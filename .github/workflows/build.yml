@@ -46,11 +46,10 @@ jobs:
           $fs.Close()
           if ($buf[0] -ne 0x4D -or $buf[1] -ne 0x5A) { throw "not an MZ image" }
 
-      - name: Self-check (parent process spoofing)
+      - name: Unit tests and self-check
         run: |
           cd test
-          cmd /c build.bat
-          .\selfcheck.exe
+          cmd /c run.bat
 
       - name: Upload artifact
         uses: actions/upload-artifact@v6

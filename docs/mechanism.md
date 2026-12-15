@@ -116,14 +116,17 @@ exe 会失败（`ERROR_ELEVATION_REQUIRED`, 740）。
 
 游戏退出后，那个挂起的 `Games.exe` 还占着一个进程（约 20 MB 内存）。
 
-- 默认模式（前台等待）：本程序 `WaitForSingleObject(游戏进程)`，游戏一退立刻
-  `TerminateProcess(父进程)`。
-- `--no-wait` 模式：本程序要立刻返回，不能自己等。于是 `SpawnKeeper()` 另起一个
-  分离的自身副本（内部参数 `--keeper <父PID> <游戏PID>`），由它等游戏退出再清理。
+- 游戏恢复运行后、进入注入等待前，本程序就会调用 `SpawnKeeper()` 另起一个分离的自身副本
+  （内部参数 `--keeper <父PID> <游戏PID>`，失败时重试）。看护进程先打开游戏和父进程句柄，
+  再等游戏退出后 `TerminateProcess(父进程)`；终止前会确认父进程映像名是 `Games.exe` /
+  `Launcher.exe`。如果打不开游戏句柄（权限或瞬时错误），它不会贸然杀父进程。
+- 普通模式：本程序仍会 `WaitForSingleObject(游戏进程)` 并显式 `Cleanup()`；看护进程是额外
+  的兜底，启动器被 Ctrl+C、关闭控制台或异常终止时仍能完成清理。
+- `--no-wait` 模式：本程序立即返回，由看护进程负责清理。
 
-`--no-wait` 下**绝不能**让父进程随本程序一起退出：游戏会在启动后某个时刻补做一次
-父进程校验，这时父进程已经没了，`OpenProcess` 失败 → 记录 `Not found matched name`
-→ 返回 `10100`。这是早期版本踩过的坑。
+绝不能让父进程在游戏运行期间被提前终止：游戏会在启动后某个时刻补做一次父进程校验，
+这时父进程已经没了，`OpenProcess` 失败 → 记录 `Not found matched name` → 返回 `10100`。
+这是早期版本踩过的坑。
 
 ## 5. 出处
 
@@ -132,7 +135,7 @@ exe 会失败（`ERROR_ELEVATION_REQUIRED`, 740）。
     - `InstalledRoots()` —— 注册表 / 卸载表 / Program Files 三路查找
     - `ResolveToGamesCore()` —— 按版本号选最高的 `Games.exe`
     - `OfficialParent::Start()` —— 挂起启动 + 永不 Resume
-    - `OfficialParent::CreateGame()` —— `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`
+    - `CreateGameProcess()` —— `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`
   - `docs/host/research/1.6.3/launcher-check/LAUNCHER_CHECK.md` —— 三步校验的逆向记录
 - Microsoft Learn：`UpdateProcThreadAttribute` / `PROC_THREAD_ATTRIBUTE_PARENT_PROCESS`、
   `WinVerifyTrust`。

@@ -15,7 +15,7 @@
 
 思路与 [Better-Endfield](https://github.com/Dr-hydra/Better-Endfield) 的
 `native/loaders/shared/official_launcher.cpp` 一致，本仓库是一个**独立、零依赖、单文件**的
-最小实现（约 1350 行 C++20，不注入任何代码，不含 Better-Endfield 的任何模块；
+最小实现（约 1600 行 C++20，默认不注入任何代码，仅 `--inject` 时按需注入；不含 Better-Endfield 的任何模块；
 默认运行后不在系统里留下任何文件）。
 
 ---
@@ -34,9 +34,11 @@
   │      CreateProcess(Endfield.exe, CREATE_SUSPENDED)
   │        └─> 游戏的直接父进程 = 步骤 (2) 那个挂起的 Games.exe
   │
-  ├─(4) ResumeThread ──> 游戏正常启动、正常登录
+  ├─(4) ResumeThread ──> 游戏正常启动、正常登录（可选：随后等待 GameAssembly.dll 注入 DLL）
   │
-  └─(5) 等游戏退出 ──> TerminateProcess 清理自建的隐藏父进程，不留僵尸
+  ├─(5) 启动独立看护进程，游戏退出后清理隐藏父进程
+  │
+  └─(6) 等游戏退出（--no-wait 则立即返回）
 ```
 
 游戏侧的校验（逆向记录见 Better-Endfield `docs/host/research/1.6.3/launcher-check/LAUNCHER_CHECK.md`）：
@@ -67,7 +69,7 @@ g++ -std=c++20 -O2 -municode -mwindows -DUNICODE -D_UNICODE ^
     -static -static-libgcc -static-libstdc++ ^
     -ffunction-sections -fdata-sections -Wl,--gc-sections -s ^
     -o EndfieldQuickLaunch.exe src\main.cpp manifest_res.o ^
-    -lwintrust -lcrypt32 -lshell32 -ladvapi32 -lversion
+    -lwintrust -lcrypt32 -lshell32 -ladvapi32
 ```
 
 产物是**自包含的单个 exe**（静态链接 libstdc++ / libgcc / winpthread），只依赖系统自带的
@@ -119,7 +121,7 @@ EndfieldQuickLaunch.exe -- -force-d3d11
 | 参数 | 说明 |
 |---|---|
 | `--game <路径>` | `Endfield.exe` 路径，缺省自动查找 |
-| `--parent <路径>` | `Games.exe` 路径，缺省自动扫描 |
+| `--parent <路径>` | `Games.exe` 路径（也接受 `Launcher.exe` 或安装目录），缺省自动扫描 |
 | `--no-parent` / `--direct-launch` | 不伪造父进程直接启动（只对不做校验的版本有效） |
 | `--inject <dll>` | 启动后等 `GameAssembly.dll` 就绪，再远程线程 `LoadLibraryW` 注入 |
 | `--inject-timeout <毫秒>` | 等待 `GameAssembly.dll` 的上限，默认 `90000`，有效范围 `0`–`3600000`；`0` = 不等待立即注入 |
@@ -128,7 +130,7 @@ EndfieldQuickLaunch.exe -- -force-d3d11
 | `--steam` | 设置 `SteamOverlayGameId` / `SteamAppId` / `SteamGameId` = `4732690` |
 | `--diagnose` | 只诊断，不启动，也不写配置 |
 | `--dry-run` | 打印将要执行的命令行，不启动，也不写配置 |
-| `--no-wait` | 启动后立即返回（另起 `--keeper` 看护进程，游戏退出后再清理隐藏父进程） |
+| `--no-wait` | 启动后立即返回（看护进程在游戏启动后即创建，游戏退出后再清理隐藏父进程） |
 | `--force` | 签名验证失败也继续 |
 | `-h` / `--help` | 帮助 |
 
@@ -147,7 +149,7 @@ EndfieldQuickLaunch.exe --config
 ```
 
 `config.ini` 不存在时会自动新建；把 exe 和 `config.ini` 一起拷到别处仍然可用，
-这是把启动器塞进随身盘或固定目录的用法。
+这是把启动器塞进随身盘或固定目录的用法。配置在所有路径校验通过后一次性写入，使用临时文件 + 原子替换，避免写到一半损坏。
 
 注意 `--config` 是**每次都要带上**的：它不是一个记忆开关，程序不会把"要用便携配置"这件事记在别处。
 
@@ -171,7 +173,7 @@ exe 清单写的是 `requireAdministrator`，**双击就会弹 UAC**，点"是"�
    GRYPHLINK / Gryphlink / Gryphline Launcher* 的 `InstallLocation`
 3. `%ProgramFiles%\Hypergryph Launcher`、`%ProgramFiles(x86)%\...`、`%LOCALAPPDATA%\GRYPHLINK` 等
 4. 在以上目录及其**带版本号的子目录**里找 `Games.exe` / `Launcher.exe`，按版本号从高到低，
-   取第一个**签名有效且是 PE 映像**的候选（最高版本目录正在更新、签名暂时无效时会自动退到下一个）
+   取第一个**是 PE 映像、签名有效且签名者为鹰角/GRYPHLINK**的候选（最高版本目录正在更新、签名暂时无效时会自动退到下一个）
 
 **游戏**（按优先级）：
 
@@ -193,8 +195,9 @@ exe 清单写的是 `requireAdministrator`，**双击就会弹 UAC**，点"是"�
 
 ## 自动查找 + 校验的细节
 
-- 候选 `Games.exe` 会走一遍 `WinVerifyTrust`，并用 `CryptQueryObject` + `CertGetNameStringW`
-  读出签名者名字，打印在 `--diagnose` 里。
+- 候选 `Games.exe` / `Launcher.exe` 会走一遍 `WinVerifyTrust`，并用 `CryptQueryObject` + `CertGetNameStringW`
+  读出签名者名字，打印在 `--diagnose` 里；只有签名者名称包含 Hypergryph / 鹰角 / GRYPHLINK / GRYPHLINE
+  才视为有效（`--force` 可跳过此限制）。
 - 构建父进程时优先调用 `kernelbase!CreateProcessW`：先读它自己的首字节，若不是
   `0xE9` / `0xEB` / `0xFF25`（没被 Steam overlay 之类内联 hook）就直连该实现，
   跳过 `kernel32` 上的转发函数；若连 kernelbase 都被改写了，则退回正常导出。
@@ -225,9 +228,10 @@ EndfieldQuickLaunch.exe 21720
 - 稳定运行 383 秒后正常退出（退出码 0），无 `10100` / `10101` / `10102`，无崩溃。
 
 **关键教训**：早期版本在 `--no-wait` 下让隐藏父进程随本程序退出，游戏随后补做父进程校验时找不到
-父进程，记录 `Not found matched name` 并返回 `10100`。现在 `--no-wait` 会先 `SpawnKeeper()`
+父进程，记录 `Not found matched name` 并返回 `10100`。现在游戏恢复运行后、进入注入等待前就会
 起一个分离的看护进程（内部参数 `--keeper <父PID> <游戏PID>`，请勿手动使用），由它等游戏退出后
-再 `TerminateProcess` 清理父进程。
+再清理父进程；普通模式和 `--no-wait` 模式都受保护，启动器异常退出或按 Ctrl+C 时看护进程仍会完成清理。
+看护进程只会在确认父进程映像名为 `Games.exe` / `Launcher.exe` 后才执行终止。
 
 ## 自校验（不需要游戏）
 
@@ -238,8 +242,11 @@ EndfieldQuickLaunch.exe 21720
 ```cmd
 cd test
 build.bat
-selfcheck.exe
+run.bat
 ```
+
+`run.bat` 会依次运行 `unit.exe`（参数解析、版本比较、路径解析、PE 头解析、配置原子写等纯逻辑单元测试）
+和 `selfcheck.exe`（父进程伪造链路）。也可以单独运行 `unit.exe` 或 `selfcheck.exe`。
 
 典型输出：
 
@@ -269,7 +276,11 @@ match=1
   本方法即失效 —— 这不是 bug，是原理边界。
 - `--inject` 要求目标进程与本程序位数一致；本程序为 x64，32 位游戏无法注入，会明确报错。
 - 自动查找命中**多个**游戏时取最近修改过的那份；也可用 `--game` 显式指定。
-- `--no-wait` 的看护进程按 PID 等待游戏退出；极端情况下若有 PID 复用，会多等一段时间。
+- 看护进程按 PID 等待游戏退出；极端情况下若有 PID 复用，会多等一段时间。它只会在确认父进程映像名为
+  `Games.exe` / `Launcher.exe` 后才终止进程。
+- 自动查找只接受签名者为鹰角/GRYPHLINK 的父进程；如果未来官方签名主体名称变化，可能需要更新名单，
+  或显式用 `--parent` 指定并加 `--force`。
+- `--inject` 的远程线程等待超时后会报告失败并保留远程内存，避免在线程仍使用该内存时释放导致目标进程崩溃。
 - `--config` 会往 exe 所在目录写 `config.ini`。放在 `Program Files` 这类普通用户无写权限的位置时，
   因为程序本身就以管理员运行通常没问题；若写入失败会打印 `[!] 配置写入失败`，其余功能不受影响。
 - `--debug` 会往 exe 所在目录写 `last-run.log`（每次覆盖）。写不进去就静默放弃，不影响启动。
@@ -280,7 +291,7 @@ match=1
 | 退出码 | 含义 |
 |---|---|
 | `0` | 成功（`--help` / `--dry-run` / `--diagnose` 正常结束也是 0） |
-| `1` | 未预期的异常 |
+| `1` | 未预期的异常，或等待游戏进程失败 |
 | `2` | 命令行参数错误 |
 | `3` | 找不到游戏，或路径无法解析 |
 | `4` | 创建游戏进程失败 |

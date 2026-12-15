@@ -16,10 +16,10 @@ if errorlevel 1 (
 
 rem -mwindows        : GUI subsystem, no console window on double-click.
 rem -static*          : no MinGW runtime DLLs required next to the exe.
+rem -O2               : optimize; -s strips symbols (-Os triggers a MinGW 16.2 link bug here).
 rem -ffunction-sections -fdata-sections + --gc-sections : drop unreferenced code.
-rem -s                 : strip symbols.
 set "CXXFLAGS=-std=c++20 -O2 -municode -mwindows -DUNICODE -D_UNICODE -Wall -Wextra -Wpedantic -Wshadow -finput-charset=UTF-8 -fexec-charset=UTF-8 -static -static-libgcc -static-libstdc++ -ffunction-sections -fdata-sections -Wl,--gc-sections -s"
-set "LIBS=-lwintrust -lcrypt32 -lshell32 -ladvapi32 -lversion"
+set "LIBS=-lwintrust -lcrypt32 -lshell32 -ladvapi32"
 
 echo [1/2] Compiling manifest resource ...
 windres -I res -o manifest_res.o res\resources.rc

@@ -4,7 +4,7 @@
 // 且全程不修改系统状态、不接触游戏。
 //
 // 编译：
-//   g++ -std=c++20 -O2 -municode -o selfcheck.exe selfcheck.cpp -lwintrust
+//   g++ -std=c++20 -O2 -municode -o selfcheck.exe selfcheck.cpp
 //
 // 运行：
 //   selfcheck.exe          编排：起"假父进程"，再把"假子进程"挂到它下面
@@ -65,14 +65,8 @@ std::wstring TempPathFor(const wchar_t* tag) {
 
 // ---- 角色：只会睡觉的"假父进程" -------------------------------------------
 int RunFakeParent() {
-    // 真实官方 Games.exe 被挂起时也是"活着但一行代码不执行"，这里用等事件近似。
-    HANDLE stop = CreateEventW(nullptr, TRUE, FALSE, L"Local\\EqSelfCheckStop");
-    if (stop) {
-        WaitForSingleObject(stop, 30000);
-        CloseHandle(stop);
-    } else {
-        Sleep(15000);
-    }
+    // 真实官方 Games.exe 被挂起时也是"活着但一行代码不执行"，这里用休眠近似。
+    Sleep(15000);
     return 0;
 }
 
@@ -190,9 +184,9 @@ int wmain(int argc, wchar_t** argv) {
     Print(L"      PID = %lu\n", childPi.dwProcessId);
 
     Print(L"[3/3] 等子进程自证父进程 ...\n");
-    WaitForSingleObject(childPi.hProcess, 15000);
+    const DWORD wait = WaitForSingleObject(childPi.hProcess, 15000);
     DWORD exitCode = 0;
-    GetExitCodeProcess(childPi.hProcess, &exitCode);
+    if (wait == WAIT_OBJECT_0) GetExitCodeProcess(childPi.hProcess, &exitCode);
 
     std::wstring report;
     FILE* file = nullptr;
@@ -208,9 +202,6 @@ int wmain(int argc, wchar_t** argv) {
     // 清理：不管成败都不留进程
     SetEnvironmentVariableW(L"EQ_SELFCHECK_EXPECTED", nullptr);
     SetEnvironmentVariableW(L"EQ_SELFCHECK_OUT", nullptr);
-    HANDLE stopEvent = OpenEventW(EVENT_MODIFY_STATE, FALSE, L"Local\\EqSelfCheckStop");
-    if (stopEvent) { SetEvent(stopEvent); CloseHandle(stopEvent); }
-    Sleep(120);
     TerminateProcess(parentPi.hProcess, 0);
     CloseHandle(parentPi.hThread);
     CloseHandle(parentPi.hProcess);
@@ -218,7 +209,8 @@ int wmain(int argc, wchar_t** argv) {
     CloseHandle(childPi.hProcess);
     DeleteProcThreadAttributeList(attrs);
 
-    const bool pass = report.find(L"match=1") != std::wstring::npos;
+    const bool pass = wait == WAIT_OBJECT_0 && exitCode == 0 &&
+        report.find(L"match=1") != std::wstring::npos;
     Print(pass ? L"结果：PASS —— 子进程的直接父进程就是那个隐藏挂起的进程。\n"
                : L"结果：FAIL —— 父进程链没有建立成功。\n");
     return pass ? 0 : 1;

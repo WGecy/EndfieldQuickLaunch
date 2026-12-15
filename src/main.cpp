@@ -7,7 +7,7 @@
 //       -> 进程存在、签名可验证，但不会显示任何界面
 //    3. 用 PROC_THREAD_ATTRIBUTE_PARENT_PROCESS 把这个挂起进程设成
 //       Endfield.exe 的父进程，骗过 OneChannelLC/U8SDK 的父进程检查
-//    4. 游戏以挂起方式创建，注入可选的 DLL，然后恢复运行
+//    4. 游戏以挂起方式创建，恢复运行后再按需注入 DLL
 //    5. 游戏退出后清理自建的父进程
 //
 //  构建：build.bat   （需要 MinGW-w64 g++）
@@ -25,13 +25,27 @@
 #include <tlhelp32.h>
 
 #include <algorithm>
+#include <cerrno>
+#include <cstdint>
 #include <cstdio>
 #include <cwchar>
 #include <filesystem>
+#include <iterator>
+#include <limits>
 #include <string>
 #include <vector>
 
 namespace fs = std::filesystem;
+
+namespace {
+
+constexpr DWORD kInjectWaitTimeoutMs = 30000;
+// GameAssembly.dll 出现后，托管运行时还需要一点时间完成初始化，再 LoadLibraryW 更稳。
+constexpr DWORD kInjectSettleMs = 1500;
+constexpr DWORD kModulePollMs = 250;
+constexpr int kMaxGameCandidates = 8;
+constexpr int kBudgetPerRoot = 20000;
+constexpr int kBudgetTotal = 120000;
 
 // --------------------------------------------------- 写盘行为（只有一个构建）
 //
@@ -47,16 +61,16 @@ namespace fs = std::filesystem;
 //   2. 标准输出被重定向到文件 / 管道  -> 写 UTF-8 字节
 //   3. 什么都没有（双击启动）        -> --debug 时缓存，退出时写到 exe 同目录的 last-run.log
 static bool g_hasConsole = false;
-static bool g_debugLog = false;    // --debug：本次运行留日志
-static std::wstring g_captured;    // 只在 g_debugLog 为真时累积
+static bool g_debugLog = false;
+static std::wstring g_captured;
 
-static fs::path ModulePath();      // 定义在后面，日志要用它定位 exe 目录
+static fs::path ModulePath();
 
 static std::string ToUtf8(const std::wstring& text) {
-    if (text.empty()) return std::string();
+    if (text.empty()) return {};
     const int required = WideCharToMultiByte(CP_UTF8, 0, text.data(),
         static_cast<int>(text.size()), nullptr, 0, nullptr, nullptr);
-    if (required <= 0) return std::string();
+    if (required <= 0) return {};
     std::string utf8(static_cast<size_t>(required), '\0');
     WideCharToMultiByte(CP_UTF8, 0, text.data(), static_cast<int>(text.size()),
         utf8.data(), required, nullptr, nullptr);
@@ -73,10 +87,8 @@ static void InitOutput() {
     if (IsConsoleHandle(output)) { g_hasConsole = true; return; }
     if (output && output != INVALID_HANDLE_VALUE) {
         const DWORD type = GetFileType(output);
-        if (type == FILE_TYPE_DISK || type == FILE_TYPE_PIPE) return;  // 重定向，直接写句柄
+        if (type == FILE_TYPE_DISK || type == FILE_TYPE_PIPE) return;
     }
-    // 双击启动时父进程（explorer）没有控制台，这里会失败：--debug 时就只留日志，
-    // 否则什么都不写。
     if (!AttachConsole(ATTACH_PARENT_PROCESS)) return;
     const HANDLE console = CreateFileW(L"CONOUT$",
         GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE,
@@ -89,7 +101,7 @@ static void InitOutput() {
 
 static void Print(const std::wstring& text) {
     if (text.empty()) return;
-    if (g_debugLog) g_captured += text;   // --debug：控制台上显示过的也留一份
+    if (g_debugLog) g_captured += text;
     if (g_hasConsole) {
         DWORD written = 0;
         if (WriteConsoleW(GetStdHandle(STD_OUTPUT_HANDLE), text.c_str(),
@@ -107,15 +119,12 @@ static void Print(const std::wstring& text) {
 
 static void PrintLine(const std::wstring& text = L"") { Print(text + L"\n"); }
 
-// --debug 时把这次运行的全部输出写到 exe 同目录的 last-run.log。
-// 写不进去（目录只读之类）就安静放弃，日志不该影响启动本身。
 static void WriteRunLog(const std::wstring& text) {
     const auto self = ModulePath();
     if (self.empty()) return;
     const fs::path file = self.parent_path() / L"last-run.log";
     FILE* stream = nullptr;
     if (_wfopen_s(&stream, file.c_str(), L"wb") != 0 || !stream) return;
-    // UTF-8 BOM，记事本打开不乱码
     const unsigned char bom[3] = { 0xEF, 0xBB, 0xBF };
     fwrite(bom, 1, sizeof(bom), stream);
     const std::string utf8 = ToUtf8(text);
@@ -146,14 +155,13 @@ static std::wstring WinError(const wchar_t* operation, DWORD code) {
     return result;
 }
 
-// ------------------------------------------------------------------ 基础工具
-
-// WinVerifyTrust / Win32 状态值统一格式化成 0xXXXXXXXX，便于贴到日志里搜。
 static std::wstring StatusHex(DWORD status) {
     wchar_t text[24]{};
     swprintf(text, 24, L"0x%08lX", static_cast<unsigned long>(status));
     return text;
 }
+
+// ------------------------------------------------------------------ 基础工具
 
 static bool IEquals(const std::wstring& a, const std::wstring& b) {
     return _wcsicmp(a.c_str(), b.c_str()) == 0;
@@ -161,6 +169,37 @@ static bool IEquals(const std::wstring& a, const std::wstring& b) {
 
 static bool IStartsWith(const std::wstring& text, const wchar_t* prefix) {
     return _wcsnicmp(text.c_str(), prefix, wcslen(prefix)) == 0;
+}
+
+static bool ContainsInsensitive(const std::wstring& text, const wchar_t* needle) {
+    const size_t length = wcslen(needle);
+    if (length == 0) return true;
+    if (text.size() < length) return false;
+    for (size_t index = 0; index + length <= text.size(); ++index) {
+        if (_wcsnicmp(text.c_str() + index, needle, length) == 0) return true;
+    }
+    return false;
+}
+
+static bool ParseUnsigned(const std::wstring& text, unsigned long long& value) {
+    if (text.empty()) return false;
+    for (wchar_t c : text) {
+        if (c < L'0' || c > L'9') return false;
+    }
+    errno = 0;
+    wchar_t* end = nullptr;
+    const unsigned long long parsed = wcstoull(text.c_str(), &end, 10);
+    if (errno == ERANGE || end == text.c_str() || *end != L'\0') return false;
+    value = parsed;
+    return true;
+}
+
+static bool ParsePid(const wchar_t* text, DWORD& pid) {
+    if (!text) return false;
+    unsigned long long value = 0;
+    if (!ParseUnsigned(text, value) || value == 0 || value > 0xFFFFFFFFull) return false;
+    pid = static_cast<DWORD>(value);
+    return true;
 }
 
 static std::wstring QuoteArg(const std::wstring& arg) {
@@ -182,12 +221,34 @@ static std::wstring QuoteArg(const std::wstring& arg) {
     return out;
 }
 
-// 统一的命令行拼装：可执行文件 + 参数。多处用到，避免各写一遍走样。
 static std::wstring CommandLineFor(const fs::path& executable,
     const std::vector<std::wstring>& arguments) {
     std::wstring command = QuoteArg(executable.wstring());
     for (const auto& argument : arguments) command += L" " + QuoteArg(argument);
     return command;
+}
+
+static fs::path NormalizePath(const fs::path& path) {
+    std::error_code ec;
+    fs::path absolute = fs::absolute(path, ec);
+    if (ec) absolute = path;
+    return absolute.lexically_normal();
+}
+
+static bool ContainsPath(const std::vector<fs::path>& paths, const fs::path& path) {
+    for (const auto& existing : paths) {
+        if (IEquals(existing.wstring(), path.wstring())) return true;
+    }
+    return false;
+}
+
+static void AddUniquePath(std::vector<fs::path>& paths, const fs::path& path) {
+    const fs::path normalized = NormalizePath(path);
+    if (!ContainsPath(paths, normalized)) paths.push_back(normalized);
+}
+
+static bool IsAllowedParentName(const std::wstring& name) {
+    return IEquals(name, L"Games.exe") || IEquals(name, L"Launcher.exe");
 }
 
 static fs::path ModulePath() {
@@ -211,11 +272,50 @@ static bool IsElevated() {
     return elevated != FALSE;
 }
 
+static bool GetEnv(const wchar_t* name, std::wstring& value) {
+    wchar_t buffer[32768]{};
+    const DWORD length = GetEnvironmentVariableW(name, buffer,
+        static_cast<DWORD>(std::size(buffer)));
+    if (!length || length >= std::size(buffer)) return false;
+    value.assign(buffer, length);
+    return true;
+}
+
+class UniqueHandle {
+public:
+    UniqueHandle() = default;
+    explicit UniqueHandle(HANDLE handle) { Reset(handle); }
+    ~UniqueHandle() { Reset(); }
+    UniqueHandle(const UniqueHandle&) = delete;
+    UniqueHandle& operator=(const UniqueHandle&) = delete;
+    UniqueHandle(UniqueHandle&& other) noexcept : handle_(other.Release()) {}
+    UniqueHandle& operator=(UniqueHandle&& other) noexcept {
+        if (this != &other) Reset(other.Release());
+        return *this;
+    }
+    HANDLE get() const { return handle_; }
+    explicit operator bool() const { return handle_ != nullptr; }
+    HANDLE Release() {
+        const HANDLE handle = handle_;
+        handle_ = nullptr;
+        return handle;
+    }
+    void Reset(HANDLE handle = nullptr) {
+        if (handle_ && handle_ != INVALID_HANDLE_VALUE) CloseHandle(handle_);
+        handle_ = (handle == INVALID_HANDLE_VALUE) ? nullptr : handle;
+    }
+private:
+    HANDLE handle_ = nullptr;
+};
+
 // -------------------------------------------------------------------- 注册表
 
 struct RegKey {
     HKEY value = nullptr;
+    RegKey() = default;
     ~RegKey() { if (value) RegCloseKey(value); }
+    RegKey(const RegKey&) = delete;
+    RegKey& operator=(const RegKey&) = delete;
 };
 
 static std::wstring RegRead(HKEY root, const wchar_t* key, const wchar_t* name,
@@ -256,76 +356,116 @@ static std::vector<std::wstring> RegSubkeys(HKEY root, const wchar_t* path,
     return names;
 }
 
+template <typename Callback>
+static void ForEachUninstallEntry(Callback&& callback) {
+    constexpr wchar_t uninstall[] = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
+    for (HKEY hive : {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE}) {
+        for (REGSAM view : {static_cast<REGSAM>(KEY_WOW64_64KEY),
+                            static_cast<REGSAM>(KEY_WOW64_32KEY)}) {
+            for (const auto& child : RegSubkeys(hive, uninstall, view)) {
+                const std::wstring key = std::wstring(uninstall) + L"\\" + child;
+                if (!callback(hive, view, key)) return;
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------- 版本号解析
 
-static std::vector<unsigned long> ParseVersion(const fs::path& path) {
-    const std::wstring name = path.parent_path().filename().wstring();
-    if (name.empty() || name.find_first_not_of(L"0123456789.") != std::wstring::npos)
-        return {};
+static std::vector<unsigned long> ParseVersionName(const std::wstring& name) {
+    if (name.empty()) return {};
+    for (wchar_t c : name) {
+        if ((c < L'0' || c > L'9') && c != L'.') return {};
+    }
     std::vector<unsigned long> result;
     size_t offset = 0;
-    try {
-        while (offset < name.size()) {
-            size_t consumed = 0;
-            result.push_back(std::stoul(name.substr(offset), &consumed));
-            offset += consumed;
-            if (offset < name.size() && name[offset++] != L'.') return {};
+    while (offset < name.size()) {
+        if (name[offset] == L'.') return {};
+        unsigned long value = 0;
+        while (offset < name.size() && name[offset] != L'.') {
+            const unsigned long digit = static_cast<unsigned long>(name[offset] - L'0');
+            if (value > (std::numeric_limits<unsigned long>::max() - digit) / 10) return {};
+            value = value * 10 + digit;
+            ++offset;
         }
-    } catch (...) {
-        return {};
+        result.push_back(value);
+        if (offset < name.size()) {
+            ++offset;
+            if (offset == name.size()) return {};
+        }
     }
     return result;
 }
 
+static std::vector<unsigned long> ParseVersion(const fs::path& path) {
+    return ParseVersionName(path.parent_path().filename().wstring());
+}
+
+struct VersionedPath {
+    fs::path path;
+    std::vector<unsigned long> version;
+};
+
+static void SortVersionedDesc(std::vector<VersionedPath>& items) {
+    std::stable_sort(items.begin(), items.end(),
+        [](const VersionedPath& left, const VersionedPath& right) {
+            return left.version > right.version;
+        });
+}
+
 // -------------------------------------------------------------- PE 与签名
 
-static bool IsPeImage(const fs::path& path) {
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
+struct PeInfo {
+    bool isPe = false;
+    bool is64 = false;
+    WORD machine = 0;
+    WORD subsystem = 0;
+};
+
+static PeInfo ReadPeInfo(const fs::path& path) {
+    PeInfo info;
+    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr,
         OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return false;
+    if (file == INVALID_HANDLE_VALUE) return info;
     IMAGE_DOS_HEADER dos{};
     DWORD bytes = 0;
-    bool ok = ReadFile(file, &dos, sizeof(dos), &bytes, nullptr) && bytes == sizeof(dos) &&
-        dos.e_magic == IMAGE_DOS_SIGNATURE && dos.e_lfanew > 0;
+    bool ok = ReadFile(file, &dos, sizeof(dos), &bytes, nullptr) &&
+        bytes == sizeof(dos) && dos.e_magic == IMAGE_DOS_SIGNATURE && dos.e_lfanew > 0;
     if (ok) {
-        SetFilePointer(file, dos.e_lfanew, nullptr, FILE_BEGIN);
-        DWORD signature = 0;
+        ok = SetFilePointer(file, dos.e_lfanew, nullptr, FILE_BEGIN) != INVALID_SET_FILE_POINTER;
+    }
+    DWORD signature = 0;
+    if (ok) {
         ok = ReadFile(file, &signature, sizeof(signature), &bytes, nullptr) &&
             bytes == sizeof(signature) && signature == IMAGE_NT_SIGNATURE;
     }
-    CloseHandle(file);
-    return ok;
-}
-
-// 读取 PE 可选头的子系统字段（2=GUI, 3=控制台），失败返回 0。
-static unsigned short PeSubsystem(const fs::path& path) {
-    HANDLE file = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr,
-        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
-    if (file == INVALID_HANDLE_VALUE) return 0;
-    IMAGE_DOS_HEADER dos{};
-    DWORD bytes = 0;
-    unsigned short subsystem = 0;
-    if (ReadFile(file, &dos, sizeof(dos), &bytes, nullptr) && bytes == sizeof(dos) &&
-        dos.e_magic == IMAGE_DOS_SIGNATURE && dos.e_lfanew > 0 &&
-        SetFilePointer(file, dos.e_lfanew, nullptr, FILE_BEGIN) != INVALID_SET_FILE_POINTER) {
-        DWORD signature = 0;
-        if (ReadFile(file, &signature, sizeof(signature), &bytes, nullptr) &&
-            bytes == sizeof(signature) && signature == IMAGE_NT_SIGNATURE) {
-            IMAGE_FILE_HEADER header{};
-            if (ReadFile(file, &header, sizeof(header), &bytes, nullptr) &&
-                bytes == sizeof(header)) {
-                IMAGE_OPTIONAL_HEADER64 optional{};
-                const DWORD wanted = header.SizeOfOptionalHeader < sizeof(optional)
-                    ? header.SizeOfOptionalHeader : static_cast<DWORD>(sizeof(optional));
-                if (ReadFile(file, &optional, wanted, &bytes, nullptr) &&
-                    bytes >= 70 && optional.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC)
-                    subsystem = optional.Subsystem;
-            }
-        }
+    IMAGE_FILE_HEADER header{};
+    if (ok) {
+        ok = ReadFile(file, &header, sizeof(header), &bytes, nullptr) &&
+            bytes == sizeof(header);
+    }
+    IMAGE_OPTIONAL_HEADER64 optional{};
+    if (ok) {
+        const DWORD wanted = std::min<DWORD>(header.SizeOfOptionalHeader,
+            static_cast<DWORD>(sizeof(optional)));
+        ok = wanted >= 70 && ReadFile(file, &optional, wanted, &bytes, nullptr) && bytes >= 70;
     }
     CloseHandle(file);
-    return subsystem;
+    if (!ok) return info;
+    if (optional.Magic != IMAGE_NT_OPTIONAL_HDR64_MAGIC &&
+        optional.Magic != IMAGE_NT_OPTIONAL_HDR32_MAGIC)
+        return info;
+    info.isPe = true;
+    info.is64 = optional.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC;
+    info.machine = header.Machine;
+    info.subsystem = optional.Subsystem;
+    return info;
 }
+
+static bool IsPeImage(const fs::path& path) { return ReadPeInfo(path).isPe; }
+
+static WORD PeSubsystem(const fs::path& path) { return ReadPeInfo(path).subsystem; }
 
 static std::wstring QuerySigner(const fs::path& path) {
     HCERTSTORE store = nullptr;
@@ -336,25 +476,26 @@ static std::wstring QuerySigner(const fs::path& path) {
             CERT_QUERY_FORMAT_FLAG_BINARY, 0, &encoding, &contentType, &format,
             &store, &message, nullptr))
         return {};
-
     std::wstring signer;
-    DWORD infoSize = 0;
-    if (CryptMsgGetParam(message, CMSG_SIGNER_INFO_PARAM, 0, nullptr, &infoSize) && infoSize) {
-        std::vector<BYTE> info(infoSize);
-        if (CryptMsgGetParam(message, CMSG_SIGNER_INFO_PARAM, 0, info.data(), &infoSize)) {
-            auto* signerInfo = reinterpret_cast<CMSG_SIGNER_INFO*>(info.data());
-            CERT_INFO certInfo{};
-            certInfo.Issuer = signerInfo->Issuer;
-            certInfo.SerialNumber = signerInfo->SerialNumber;
-            PCCERT_CONTEXT cert = CertFindCertificateInStore(store,
-                X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0,
-                CERT_FIND_SUBJECT_CERT, &certInfo, nullptr);
-            if (cert) {
-                wchar_t name[512]{};
-                if (CertGetNameStringW(cert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, nullptr,
-                        name, static_cast<DWORD>(std::size(name))))
-                    signer = name;
-                CertFreeCertificateContext(cert);
+    if (message && store) {
+        DWORD infoSize = 0;
+        if (CryptMsgGetParam(message, CMSG_SIGNER_INFO_PARAM, 0, nullptr, &infoSize) && infoSize) {
+            std::vector<BYTE> info(infoSize);
+            if (CryptMsgGetParam(message, CMSG_SIGNER_INFO_PARAM, 0, info.data(), &infoSize)) {
+                auto* signerInfo = reinterpret_cast<CMSG_SIGNER_INFO*>(info.data());
+                CERT_INFO certInfo{};
+                certInfo.Issuer = signerInfo->Issuer;
+                certInfo.SerialNumber = signerInfo->SerialNumber;
+                PCCERT_CONTEXT cert = CertFindCertificateInStore(store,
+                    X509_ASN_ENCODING | PKCS_7_ASN_ENCODING, 0,
+                    CERT_FIND_SUBJECT_CERT, &certInfo, nullptr);
+                if (cert) {
+                    wchar_t name[512]{};
+                    if (CertGetNameStringW(cert, CERT_NAME_SIMPLE_DISPLAY_TYPE, 0, nullptr,
+                            name, static_cast<DWORD>(std::size(name))))
+                        signer = name;
+                    CertFreeCertificateContext(cert);
+                }
             }
         }
     }
@@ -363,10 +504,19 @@ static std::wstring QuerySigner(const fs::path& path) {
     return signer;
 }
 
+static bool IsExpectedSigner(const std::wstring& signer) {
+    return ContainsInsensitive(signer, L"hypergryph") ||
+           ContainsInsensitive(signer, L"鹰角") ||
+           ContainsInsensitive(signer, L"gryphlink") ||
+           ContainsInsensitive(signer, L"gryphline");
+}
+
 struct TrustResult {
     bool trusted = false;
+    bool signerExpected = false;
     LONG status = 0;
     std::wstring signer;
+    bool valid() const { return trusted && signerExpected; }
 };
 
 static TrustResult VerifyAuthenticode(const fs::path& path) {
@@ -391,31 +541,48 @@ static TrustResult VerifyAuthenticode(const fs::path& path) {
     data.dwStateAction = WTD_STATEACTION_CLOSE;
     WinVerifyTrust(nullptr, &policy, &data);
 
-    if (result.trusted) result.signer = QuerySigner(path);
+    if (result.trusted) {
+        result.signer = QuerySigner(path);
+        result.signerExpected = IsExpectedSigner(result.signer);
+    }
     return result;
+}
+
+static void PrintTrustResult(const TrustResult& trust, bool force) {
+    if (trust.valid()) {
+        PrintLine(L"[+] 签名验证通过" +
+            (trust.signer.empty() ? std::wstring() : L"（" + trust.signer + L"）"));
+        return;
+    }
+    if (trust.trusted) {
+        PrintLine(L"[!] 签名有效，但签名者不在预期名单" +
+            (trust.signer.empty() ? std::wstring() : L"（" + trust.signer + L"）") +
+            L" (" + StatusHex(trust.status) + L")");
+    } else {
+        PrintLine(L"[!] 签名验证未通过 (" + StatusHex(trust.status) + L")");
+    }
+    if (force) PrintLine(L"    --force 已指定，继续执行。");
+    else PrintLine(L"    正式的游戏父进程校验会失败。加 --force 可强行继续。");
 }
 
 // ------------------------------------------------------------ 官方启动器发现
 
 static void AddRoot(std::vector<fs::path>& roots, const fs::path& path) {
     if (path.empty()) return;
-    fs::path root = path;
+    fs::path root = NormalizePath(path);
     if (root.has_extension() && IEquals(root.extension().wstring(), L".exe"))
         root = root.parent_path();
-    if (std::none_of(roots.begin(), roots.end(),
-            [&](const fs::path& existing) { return IEquals(existing.wstring(), root.wstring()); }))
-        roots.push_back(root);
+    if (root.empty()) return;
+    if (!ContainsPath(roots, root)) roots.push_back(root);
 }
 
 static std::vector<fs::path> InstalledLauncherRoots() {
     std::vector<fs::path> roots;
-
-    // 1) 协议注册表：hypergryphlauncher* / gryphlinklauncher*
     for (const auto& protocol : RegSubkeys(HKEY_CLASSES_ROOT, L"")) {
         if (!IStartsWith(protocol, L"hypergryphlauncher") &&
             !IStartsWith(protocol, L"gryphlinklauncher"))
             continue;
-        const auto command = RegRead(HKEY_CLASSES_ROOT,
+        const std::wstring command = RegRead(HKEY_CLASSES_ROOT,
             (protocol + L"\\shell\\open\\command").c_str(), nullptr);
         if (command.empty()) continue;
         int count = 0;
@@ -425,30 +592,18 @@ static std::vector<fs::path> InstalledLauncherRoots() {
             LocalFree(arguments);
         }
     }
-
-    // 2) 卸载表里的 DisplayName
-    constexpr wchar_t uninstall[] = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
-    for (HKEY hive : {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE}) {
-        for (REGSAM view : {static_cast<REGSAM>(KEY_WOW64_64KEY),
-                            static_cast<REGSAM>(KEY_WOW64_32KEY)}) {
-            for (const auto& child : RegSubkeys(hive, uninstall, view)) {
-                const std::wstring key = std::wstring(uninstall) + L"\\" + child;
-                const auto name = RegRead(hive, key.c_str(), L"DisplayName", view);
-                if (!IEquals(name, L"鹰角启动器") && !IEquals(name, L"Hypergryph Launcher") &&
-                    !IEquals(name, L"GRYPHLINK") && !IEquals(name, L"Gryphlink") &&
-                    !IEquals(name, L"Gryphline Launcher"))
-                    continue;
-                AddRoot(roots, RegRead(hive, key.c_str(), L"InstallLocation", view));
-            }
+    ForEachUninstallEntry([&](HKEY hive, REGSAM view, const std::wstring& key) {
+        const std::wstring name = RegRead(hive, key.c_str(), L"DisplayName", view);
+        if (IEquals(name, L"鹰角启动器") || IEquals(name, L"Hypergryph Launcher") ||
+            IEquals(name, L"GRYPHLINK") || IEquals(name, L"Gryphlink") ||
+            IEquals(name, L"Gryphline Launcher")) {
+            AddRoot(roots, RegRead(hive, key.c_str(), L"InstallLocation", view));
         }
-    }
-
-    // 3) 常见安装目录
+        return true;
+    });
     for (const wchar_t* variable : {L"ProgramFiles", L"ProgramFiles(x86)", L"LOCALAPPDATA"}) {
-        wchar_t value[32768]{};
-        const DWORD length = GetEnvironmentVariableW(variable, value,
-            static_cast<DWORD>(std::size(value)));
-        if (length && length < std::size(value)) {
+        std::wstring value;
+        if (GetEnv(variable, value)) {
             AddRoot(roots, fs::path(value) / L"Hypergryph Launcher");
             AddRoot(roots, fs::path(value) / L"GRYPHLINK");
         }
@@ -461,56 +616,73 @@ static bool ResolveToGamesCore(const fs::path& input, fs::path& resolved) {
     fs::path folder = input;
     if (fs::is_regular_file(input, ec)) {
         if (IEquals(input.filename().wstring(), L"Games.exe")) {
-            resolved = input;
+            resolved = NormalizePath(input);
             return true;
         }
         folder = input.parent_path();
     }
-    std::vector<fs::path> candidates;
-    if (fs::is_directory(folder, ec)) {
-        if (fs::is_regular_file(folder / L"Games.exe", ec))
-            candidates.push_back(folder / L"Games.exe");
-        for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec)) {
-            const auto games = it->path() / L"Games.exe";
-            if (!ParseVersion(games).empty() && fs::is_regular_file(games, ec))
-                candidates.push_back(games);
+    std::vector<VersionedPath> candidates;
+    std::error_code dirError;
+    if (fs::is_directory(folder, dirError)) {
+        std::error_code directError;
+        const fs::path direct = folder / L"Games.exe";
+        if (fs::is_regular_file(direct, directError)) {
+            candidates.push_back({ NormalizePath(direct), ParseVersion(direct) });
+        }
+        std::error_code iterError;
+        for (fs::directory_iterator it(folder, fs::directory_options::skip_permission_denied,
+                 iterError), end; !iterError && it != end; it.increment(iterError)) {
+            std::error_code entryError;
+            if (!it->is_directory(entryError)) continue;
+            const fs::path games = it->path() / L"Games.exe";
+            std::error_code fileError;
+            if (!fs::is_regular_file(games, fileError)) continue;
+            auto version = ParseVersion(games);
+            if (version.empty()) continue;
+            candidates.push_back({ NormalizePath(games), std::move(version) });
         }
     }
     if (!candidates.empty()) {
-        std::stable_sort(candidates.begin(), candidates.end(),
-            [](const fs::path& a, const fs::path& b) { return ParseVersion(a) > ParseVersion(b); });
-        resolved = candidates.front();
+        SortVersionedDesc(candidates);
+        resolved = candidates.front().path;
         return true;
     }
-    if (fs::is_regular_file(input, ec)) {
-        resolved = input;
+    std::error_code finalError;
+    if (fs::is_regular_file(input, finalError) &&
+        IsAllowedParentName(input.filename().wstring())) {
+        resolved = NormalizePath(input);
         return true;
     }
     return false;
 }
 
 static std::vector<fs::path> CollectLauncherCandidates() {
-    std::vector<fs::path> candidates;
-    for (const auto& root : InstalledLauncherRoots()) {
+    std::vector<VersionedPath> versioned;
+    auto add = [&](const fs::path& path, bool requireVersion) {
         std::error_code ec;
-        if (fs::is_regular_file(root / L"Games.exe", ec))
-            candidates.push_back(root / L"Games.exe");
-        if (fs::is_regular_file(root / L"Launcher.exe", ec))
-            candidates.push_back(root / L"Launcher.exe");
-        for (fs::directory_iterator it(root, ec), end;
-             !ec && it != end; it.increment(ec)) {
-            const auto games = it->path() / L"Games.exe";
-            if (!ParseVersion(games).empty() && fs::is_regular_file(games, ec))
-                candidates.push_back(games);
-            const auto launcher = it->path() / L"Launcher.exe";
-            if (!ParseVersion(launcher).empty() && fs::is_regular_file(launcher, ec))
-                candidates.push_back(launcher);
-            ec.clear();
+        if (!fs::is_regular_file(path, ec)) return;
+        auto version = ParseVersion(path);
+        if (requireVersion && version.empty()) return;
+        versioned.push_back({ NormalizePath(path), std::move(version) });
+    };
+    for (const auto& root : InstalledLauncherRoots()) {
+        add(root / L"Games.exe", false);
+        add(root / L"Launcher.exe", false);
+        std::error_code dirError;
+        for (fs::directory_iterator it(root, fs::directory_options::skip_permission_denied,
+                 dirError), end; !dirError && it != end; it.increment(dirError)) {
+            std::error_code entryError;
+            if (!it->is_directory(entryError)) continue;
+            add(it->path() / L"Games.exe", true);
+            add(it->path() / L"Launcher.exe", true);
         }
     }
-    std::stable_sort(candidates.begin(), candidates.end(),
-        [](const fs::path& a, const fs::path& b) { return ParseVersion(a) > ParseVersion(b); });
-    return candidates;
+    SortVersionedDesc(versioned);
+    std::vector<fs::path> result;
+    for (auto& item : versioned) {
+        if (!ContainsPath(result, item.path)) result.push_back(std::move(item.path));
+    }
+    return result;
 }
 
 // -------------------------------------------------------------- 游戏路径发现
@@ -521,8 +693,9 @@ static bool LooksLikeSystemDir(const std::wstring& name) {
         L"PerfLogs", L"Windows.old", L"node_modules", L".git", L"Temp", L"tmp",
         L"Microsoft", L"Packages", L"WinSxS", L"ProgramData",
         L"WindowsApps", L"SystemApps", L"$WinREAgent", L"Config.Msi"};
-    for (const auto* blocked_name : blocked)
-        if (IEquals(name, blocked_name)) return true;
+    for (const auto* blockedName : blocked) {
+        if (IEquals(name, blockedName)) return true;
+    }
     return false;
 }
 
@@ -533,122 +706,99 @@ static void SearchDirectoryForGame(const fs::path& directory, int depth,
     fs::directory_iterator it(directory, fs::directory_options::skip_permission_denied, ec), end;
     for (; !ec && it != end && budget > 0; it.increment(ec)) {
         --budget;
-        const fs::path& path = it->path();
+        const fs::path path = it->path();
         const std::wstring name = path.filename().wstring();
         std::error_code entryError;
         if (it->is_directory(entryError)) {
             if (LooksLikeSystemDir(name)) continue;
-            // junction / 符号链接（如 C:\Users\All Users）跳过：不重复遍历同一棵树，
-            // 也不会因为成环而把预算耗光。
             const DWORD attributes = GetFileAttributesW(path.c_str());
             if (attributes != INVALID_FILE_ATTRIBUTES &&
                 (attributes & FILE_ATTRIBUTE_REPARSE_POINT))
                 continue;
-            if (fs::is_regular_file(path / L"Endfield.exe", entryError))
-                found.push_back(path / L"Endfield.exe");
+            std::error_code fileError;
+            if (fs::is_regular_file(path / L"Endfield.exe", fileError))
+                AddUniquePath(found, path / L"Endfield.exe");
             if (depth > 0) SearchDirectoryForGame(path, depth - 1, budget, found);
         } else if (IEquals(name, L"Endfield.exe")) {
-            found.push_back(path);
+            std::error_code fileError;
+            if (fs::is_regular_file(path, fileError)) AddUniquePath(found, path);
         }
-        if (found.size() >= 8) return;
+        if (found.size() >= static_cast<size_t>(kMaxGameCandidates)) return;
     }
 }
 
 static fs::path FindGameExecutable() {
     std::vector<fs::path> found;
-    // 预算按“每个起点一份”发放：单个目录再大也不会把后面的起点饿死。
-    // 提权运行能枚举到 Program Files 下那些普通权限看不到的条目
-    // （以前 shared 一份预算时，C: 盘没扫完预算就光了，D:\Games 永远轮不到，
-    //  于是不带缓存启动会报“没有自动找到 Endfield.exe”）。
-    // budgetTotal 兜住最坏情况，仍然是有限次枚举。
-    constexpr int kBudgetPerRoot = 20000;
-    int budgetTotal = 120000;
-
+    int budgetTotal = kBudgetTotal;
     auto scanFrom = [&](const fs::path& start, int depth) {
-        if (budgetTotal <= 0 || found.size() >= 8) return;
+        if (budgetTotal <= 0 || start.empty() ||
+            found.size() >= static_cast<size_t>(kMaxGameCandidates))
+            return;
         int budget = std::min(kBudgetPerRoot, budgetTotal);
         const int granted = budget;
-        SearchDirectoryForGame(start, depth, budget, found);
-        budgetTotal -= granted - budget;   // 只扣真正用掉的部分
+        SearchDirectoryForGame(NormalizePath(start), depth, budget, found);
+        budgetTotal -= granted - budget;
     };
-
-    // 1) 卸载表里名字带 Endfield 的条目
-    constexpr wchar_t uninstall[] = L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall";
-    for (HKEY hive : {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE}) {
-        for (REGSAM view : {static_cast<REGSAM>(KEY_WOW64_64KEY),
-                            static_cast<REGSAM>(KEY_WOW64_32KEY)}) {
-            for (const auto& child : RegSubkeys(hive, uninstall, view)) {
-                if (budgetTotal <= 0) break;
-                const std::wstring key = std::wstring(uninstall) + L"\\" + child;
-                const auto name = RegRead(hive, key.c_str(), L"DisplayName", view);
-                if (name.empty()) continue;
-                if (name.find(L"Endfield") == std::wstring::npos &&
-                    name.find(L"终末地") == std::wstring::npos)
-                    continue;
-                auto location = RegRead(hive, key.c_str(), L"InstallLocation", view);
-                if (location.empty()) continue;
-                // 安装目录本身或最多三层子目录里找，复用同一套扫描逻辑。
-                const fs::path directory(location);
-                std::error_code ec;
-                if (fs::is_regular_file(directory / L"Endfield.exe", ec))
-                    found.push_back(directory / L"Endfield.exe");
-                else
-                    scanFrom(directory, 3);
-            }
+    auto hasPeGame = [&]() {
+        for (const auto& path : found) {
+            if (ReadPeInfo(path).isPe) return true;
         }
-    }
-
-    // 2) 兜底：有限深度的目录扫描
-    if (found.empty()) {
+        return false;
+    };
+    ForEachUninstallEntry([&](HKEY hive, REGSAM view, const std::wstring& key) -> bool {
+        if (budgetTotal <= 0 || found.size() >= static_cast<size_t>(kMaxGameCandidates))
+            return false;
+        const std::wstring name = RegRead(hive, key.c_str(), L"DisplayName", view);
+        if (name.empty()) return true;
+        if (!ContainsInsensitive(name, L"endfield") &&
+            name.find(L"终末地") == std::wstring::npos)
+            return true;
+        const std::wstring location = RegRead(hive, key.c_str(), L"InstallLocation", view);
+        if (location.empty()) return true;
+        const fs::path directory = NormalizePath(location);
+        std::error_code ec;
+        if (fs::is_regular_file(directory / L"Endfield.exe", ec)) {
+            AddUniquePath(found, directory / L"Endfield.exe");
+        } else {
+            scanFrom(directory, 3);
+        }
+        return budgetTotal > 0 && found.size() < static_cast<size_t>(kMaxGameCandidates);
+    });
+    if (!hasPeGame()) {
         std::vector<fs::path> startPoints;
-        // 非系统盘优先：游戏基本不装在 C:，先把 D:/E:/… 扫完，
-        // 系统盘上那些又大又没用的目录就影响不到结果。
         for (wchar_t drive = L'D'; drive <= L'Z'; ++drive) {
-            wchar_t root[4] = {drive, L':', L'\\', L'\0'};
+            wchar_t root[4] = { drive, L':', L'\\', L'\0' };
             if (GetDriveTypeW(root) == DRIVE_FIXED) startPoints.emplace_back(root);
         }
         for (const wchar_t* variable : {L"ProgramFiles", L"ProgramFiles(x86)", L"LOCALAPPDATA"}) {
-            wchar_t value[32768]{};
-            const DWORD length = GetEnvironmentVariableW(variable, value,
-                static_cast<DWORD>(std::size(value)));
-            if (length && length < std::size(value)) startPoints.emplace_back(value);
+            std::wstring value;
+            if (GetEnv(variable, value)) startPoints.emplace_back(value);
         }
-        {
-            wchar_t systemDrive[16]{};
-            const DWORD length = GetEnvironmentVariableW(L"SystemDrive", systemDrive,
-                static_cast<DWORD>(std::size(systemDrive)));
-            if (length && length < std::size(systemDrive))
-                startPoints.emplace_back(std::wstring(systemDrive) + L"\\");
-        }
+        std::wstring systemDrive;
+        if (GetEnv(L"SystemDrive", systemDrive)) startPoints.emplace_back(systemDrive + L"\\");
         for (const auto& start : startPoints) {
             scanFrom(start, 3);
-            if (!found.empty()) break;
+            if (hasPeGame()) break;
         }
     }
-
-    if (found.empty()) return {};
-    // 多处安装时选最近改动过的那份（更可能是当前在玩的版本）；
-    // 时间相同再按路径字典序，保证结果稳定可复现。
-    auto modifiedAt = [](const fs::path& path) {
-        std::error_code error;
-        const auto time = fs::last_write_time(path, error);
-        return error ? fs::file_time_type::min() : time;
-    };
-    std::stable_sort(found.begin(), found.end(),
-        [&](const fs::path& left, const fs::path& right) {
-            const auto leftTime = modifiedAt(left), rightTime = modifiedAt(right);
-            if (leftTime != rightTime) return leftTime > rightTime;
-            return left < right;
+    struct FoundGame { fs::path path; fs::file_time_type modified; };
+    std::vector<FoundGame> games;
+    for (const auto& path : found) {
+        if (!ReadPeInfo(path).isPe) continue;
+        std::error_code ec;
+        const auto time = fs::last_write_time(path, ec);
+        games.push_back({ path, ec ? fs::file_time_type::min() : time });
+    }
+    if (games.empty()) return {};
+    std::stable_sort(games.begin(), games.end(),
+        [](const FoundGame& left, const FoundGame& right) {
+            if (left.modified != right.modified) return left.modified > right.modified;
+            return left.path < right.path;
         });
-    return found.front();
+    return games.front().path;
 }
 
 // ---------------------------------------------------------------- 配置文件
-//
-// 缓存位置只由 --config 决定：
-//   加了 --config -> exe 同目录的 config.ini（便携模式，双击/快捷方式都能带上）
-//   没加          -> 什么都不读写，每次启动重新自动扫描。
-// g_configPath 为空是统一的“不启用缓存”状态，所有读写都在这里短路。
 
 static fs::path g_configPath;
 
@@ -660,15 +810,35 @@ static std::wstring ReadConfig(const wchar_t* key) {
     return buffer;
 }
 
-// WritePrivateProfileStringW 会在文件不存在时自动新建（含父目录），
-// 所以“没有 config.ini 就按这次找到的路径建一个”不需要额外代码。
-static void WriteConfig(const wchar_t* key, const std::wstring& value) {
-    if (g_configPath.empty()) return;
+static bool WriteConfigFile(const std::wstring& game, const std::wstring& parent) {
+    if (g_configPath.empty()) return true;
     std::error_code ec;
     fs::create_directories(g_configPath.parent_path(), ec);
-    if (!WritePrivateProfileStringW(L"Launch", key, value.c_str(), g_configPath.c_str()))
-        PrintLine(L"[!] 配置写入失败 (Win32 " + std::to_wstring(GetLastError()) +
-            L")：" + g_configPath.wstring());
+    const fs::path temp = fs::path(g_configPath.wstring() + L"." +
+        std::to_wstring(GetCurrentProcessId()) + L".tmp");
+    DeleteFileW(temp.c_str());
+    bool ok = WritePrivateProfileStringW(L"Launch", L"game", game.c_str(),
+        temp.c_str()) != 0;
+    if (ok) {
+        ok = WritePrivateProfileStringW(L"Launch", L"parent", parent.c_str(),
+            temp.c_str()) != 0;
+    }
+    if (!ok) {
+        const DWORD error = GetLastError();
+        DeleteFileW(temp.c_str());
+        PrintLine(L"[!] 配置写入失败 (Win32 " + std::to_wstring(error) + L")：" +
+            g_configPath.wstring());
+        return false;
+    }
+    if (!MoveFileExW(temp.c_str(), g_configPath.c_str(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        const DWORD error = GetLastError();
+        DeleteFileW(temp.c_str());
+        PrintLine(L"[!] 配置替换失败 (Win32 " + std::to_wstring(error) + L")：" +
+            g_configPath.wstring());
+        return false;
+    }
+    return true;
 }
 
 static void InitConfig(bool portable) {
@@ -709,18 +879,78 @@ static BOOL CreateProcessWithoutOverlayHook(LPCWSTR applicationName,
         currentDirectory, startupInfo, processInformation);
 }
 
+static bool CreateGameProcess(HANDLE parent, const fs::path& game,
+    const std::vector<std::wstring>& arguments, DWORD creationFlags,
+    PROCESS_INFORMATION& info, std::wstring& error, DWORD& lastError) {
+    lastError = 0;
+    std::wstring command = CommandLineFor(game, arguments);
+    if (!parent) {
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        if (!CreateProcessW(game.c_str(), command.data(), nullptr, nullptr, FALSE,
+                creationFlags, nullptr, game.parent_path().c_str(), &startup, &info)) {
+            lastError = GetLastError();
+            error = WinError(L"创建游戏进程失败", lastError);
+            return false;
+        }
+        return true;
+    }
+    SIZE_T size = 0;
+    InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
+    if (!size) {
+        lastError = GetLastError();
+        error = WinError(L"初始化属性列表失败", lastError);
+        return false;
+    }
+    const SIZE_T words = (size + sizeof(std::uintptr_t) - 1) / sizeof(std::uintptr_t);
+    std::vector<std::uintptr_t> storage(words);
+    auto attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
+    if (!InitializeProcThreadAttributeList(attributes, 1, 0, &size)) {
+        lastError = GetLastError();
+        error = WinError(L"初始化属性列表失败", lastError);
+        return false;
+    }
+    HANDLE parentHandle = parent;
+    if (!UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_PARENT_PROCESS,
+            &parentHandle, sizeof(parentHandle), nullptr, nullptr)) {
+        lastError = GetLastError();
+        DeleteProcThreadAttributeList(attributes);
+        error = WinError(L"设置父进程属性失败", lastError);
+        return false;
+    }
+    STARTUPINFOEXW startup{};
+    startup.StartupInfo.cb = sizeof(startup);
+    startup.StartupInfo.dwFlags = STARTF_USESHOWWINDOW;
+    startup.StartupInfo.wShowWindow = SW_SHOWNORMAL;
+    startup.lpAttributeList = attributes;
+    const BOOL created = CreateProcessW(game.c_str(), command.data(),
+        nullptr, nullptr, FALSE, creationFlags | EXTENDED_STARTUPINFO_PRESENT,
+        nullptr, game.parent_path().c_str(), &startup.StartupInfo, &info);
+    lastError = GetLastError();
+    DeleteProcThreadAttributeList(attributes);
+    if (!created) {
+        error = WinError(L"创建游戏进程失败", lastError);
+        return false;
+    }
+    return true;
+}
+
 class OfficialParent {
 public:
-    ~OfficialParent() { Cleanup(); }
+    OfficialParent() = default;
+    ~OfficialParent() {
+        if (terminateOnDestroy_) Cleanup();
+        else Detach();
+    }
+    OfficialParent(const OfficialParent&) = delete;
+    OfficialParent& operator=(const OfficialParent&) = delete;
 
     bool Start(const fs::path& executable, std::wstring& error) {
         if (process_) { error = L"父进程已经启动过了。"; return false; }
-
         STARTUPINFOW startup{};
         startup.cb = sizeof(startup);
         startup.dwFlags = STARTF_USESHOWWINDOW;
         startup.wShowWindow = SW_HIDE;
-
         PROCESS_INFORMATION info{};
         std::wstring command = QuoteArg(executable.wstring());
         if (!CreateProcessWithoutOverlayHook(executable.c_str(), command.data(),
@@ -729,77 +959,35 @@ public:
             error = WinError(L"创建官方启动器父进程失败", GetLastError());
             return false;
         }
-        process_ = info.hProcess;
-        thread_ = info.hThread;   // 永不 Resume，句柄保留到析构即可
+        process_.Reset(info.hProcess);
+        thread_.Reset(info.hThread);
+        terminateOnDestroy_ = true;
         return true;
     }
 
-    bool CreateGame(const fs::path& game, const std::vector<std::wstring>& arguments,
-        DWORD creationFlags, PROCESS_INFORMATION& info, std::wstring& error) const {
-        SIZE_T size = 0;
-        InitializeProcThreadAttributeList(nullptr, 1, 0, &size);
-        if (!size) {
-            error = WinError(L"初始化属性列表失败", GetLastError());
-            return false;
-        }
-        std::vector<unsigned char> storage(size);
-        auto attributes = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(storage.data());
-        if (!InitializeProcThreadAttributeList(attributes, 1, 0, &size)) {
-            error = WinError(L"初始化属性列表失败", GetLastError());
-            return false;
-        }
-        HANDLE parent = process_;
-        if (!UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_PARENT_PROCESS,
-                &parent, sizeof(parent), nullptr, nullptr)) {
-            DeleteProcThreadAttributeList(attributes);
-            error = WinError(L"设置父进程属性失败", GetLastError());
-            return false;
-        }
-
-        STARTUPINFOEXW startup{};
-        startup.StartupInfo.cb = sizeof(startup);
-        startup.StartupInfo.dwFlags = STARTF_USESHOWWINDOW;
-        startup.StartupInfo.wShowWindow = SW_SHOWNORMAL;
-        startup.lpAttributeList = attributes;
-
-        std::wstring command = CommandLineFor(game, arguments);
-
-        const BOOL created = CreateProcessW(game.c_str(), command.data(),
-            nullptr, nullptr, FALSE, creationFlags | EXTENDED_STARTUPINFO_PRESENT,
-            nullptr, game.parent_path().c_str(), &startup.StartupInfo, &info);
-        const DWORD lastError = GetLastError();
-        DeleteProcThreadAttributeList(attributes);
-        if (!created) {
-            error = WinError(L"创建游戏进程失败", lastError);
-            return false;
-        }
-        return true;
-    }
-
-    bool valid() const { return process_ != nullptr; }
-    HANDLE handle() const { return process_; }
+    bool valid() const { return static_cast<bool>(process_); }
+    HANDLE handle() const { return process_.get(); }
+    void SetTerminateOnDestroy(bool value) { terminateOnDestroy_ = value; }
 
     void Cleanup() {
         if (process_) {
-            if (WaitForSingleObject(process_, 0) == WAIT_TIMEOUT)
-                TerminateProcess(process_, 0);
-            WaitForSingleObject(process_, 5000);   // 等内核回收，最多 5 秒
-            CloseHandle(process_);
-            process_ = nullptr;
+            if (WaitForSingleObject(process_.get(), 0) == WAIT_TIMEOUT)
+                TerminateProcess(process_.get(), 0);
+            WaitForSingleObject(process_.get(), 5000);
+            process_.Reset();
         }
-        if (thread_) { CloseHandle(thread_); thread_ = nullptr; }
+        thread_.Reset();
     }
 
-    // 只放弃句柄，不杀进程。--no-wait 时必须这样做：一旦这里把隐藏的官方父进程
-    // 杀掉，游戏稍后再做父进程校验就会失败（10100）。
     void Detach() {
-        if (process_) { CloseHandle(process_); process_ = nullptr; }
-        if (thread_) { CloseHandle(thread_); thread_ = nullptr; }
+        process_.Reset();
+        thread_.Reset();
     }
 
 private:
-    HANDLE process_ = nullptr;
-    HANDLE thread_ = nullptr;
+    UniqueHandle process_;
+    UniqueHandle thread_;
+    bool terminateOnDestroy_ = true;
 };
 
 // ------------------------------------------------------------ 远程线程注入
@@ -820,28 +1008,34 @@ static void* RemoteModuleBaseOnce(DWORD processId, const wchar_t* moduleName) {
     return base;
 }
 
-// 进程刚创建时模块快照可能失败（ERROR_BAD_LENGTH），因此带重试。
 static void* RemoteModuleBase(DWORD processId, const wchar_t* moduleName,
-    DWORD timeoutMs = 5000) {
+    HANDLE cancelProcess, DWORD timeoutMs) {
     const ULONGLONG deadline = GetTickCount64() + timeoutMs;
     for (;;) {
+        if (cancelProcess && WaitForSingleObject(cancelProcess, 0) == WAIT_OBJECT_0)
+            return nullptr;
         if (void* base = RemoteModuleBaseOnce(processId, moduleName)) return base;
         if (GetTickCount64() >= deadline) return nullptr;
-        Sleep(100);
+        Sleep(kModulePollMs);
     }
 }
 
-static bool InjectLibrary(HANDLE process, DWORD processId, const fs::path& dll,
-    std::wstring& error) {
-    // 32/64 位不匹配时远程线程必然失败，先挡掉，免得给出误导性的“LoadLibraryW 返回失败”。
+static bool CheckArchitecture(HANDLE process, std::wstring& error) {
     BOOL targetWow64 = FALSE, selfWow64 = FALSE;
-    IsWow64Process(process, &targetWow64);
-    IsWow64Process(GetCurrentProcess(), &selfWow64);
+    if (!IsWow64Process(process, &targetWow64) ||
+        !IsWow64Process(GetCurrentProcess(), &selfWow64)) {
+        error = WinError(L"检测进程位数失败", GetLastError());
+        return false;
+    }
     if (targetWow64 != selfWow64) {
         error = L"目标进程与本程序位数不一致（32/64 位），无法注入 DLL。";
         return false;
     }
+    return true;
+}
 
+static bool InjectLibrary(HANDLE process, DWORD processId, const fs::path& dll,
+    std::wstring& error) {
     const std::wstring path = dll.wstring();
     const SIZE_T bytes = (path.size() + 1) * sizeof(wchar_t);
     void* remote = VirtualAllocEx(process, nullptr, bytes,
@@ -851,11 +1045,13 @@ static bool InjectLibrary(HANDLE process, DWORD processId, const fs::path& dll,
         return false;
     }
     bool ok = WriteProcessMemory(process, remote, path.c_str(), bytes, nullptr) != FALSE;
+    bool freeRemote = true;
     if (ok) {
         HMODULE localKernel32 = GetModuleHandleW(L"kernel32.dll");
-        auto localLoadLibrary = reinterpret_cast<BYTE*>(
-            GetProcAddress(localKernel32, "LoadLibraryW"));
-        auto remoteKernel32 = static_cast<BYTE*>(RemoteModuleBase(processId, L"kernel32.dll"));
+        auto localLoadLibrary = localKernel32 ? reinterpret_cast<BYTE*>(
+            GetProcAddress(localKernel32, "LoadLibraryW")) : nullptr;
+        auto remoteKernel32 = static_cast<BYTE*>(
+            RemoteModuleBase(processId, L"kernel32.dll", process, 5000));
         if (!localLoadLibrary || !remoteKernel32) {
             error = std::wstring(L"无法定位 LoadLibraryW（本进程 kernel32=") +
                 (localLoadLibrary ? L"ok" : L"失败") + L"，目标进程 kernel32=" +
@@ -870,11 +1066,28 @@ static bool InjectLibrary(HANDLE process, DWORD processId, const fs::path& dll,
                 error = WinError(L"创建远程线程失败", GetLastError());
                 ok = false;
             } else {
-                WaitForSingleObject(thread, 30000);
+                const DWORD wait = WaitForSingleObject(thread, kInjectWaitTimeoutMs);
                 DWORD exitCode = 0;
-                GetExitCodeThread(thread, &exitCode);
+                BOOL gotExit = FALSE;
+                DWORD waitError = 0;
+                if (wait == WAIT_OBJECT_0) {
+                    gotExit = GetExitCodeThread(thread, &exitCode);
+                    if (!gotExit) waitError = GetLastError();
+                } else if (wait == WAIT_FAILED) {
+                    waitError = GetLastError();
+                }
                 CloseHandle(thread);
-                if (exitCode == 0) {
+                if (wait == WAIT_TIMEOUT) {
+                    error = L"注入线程等待超时（DLL 可能仍在加载）；为避免破坏目标进程，保留远程内存。";
+                    ok = false;
+                    freeRemote = false;
+                } else if (wait == WAIT_FAILED) {
+                    error = WinError(L"等待注入线程失败", waitError);
+                    ok = false;
+                } else if (!gotExit) {
+                    error = WinError(L"读取注入线程退出码失败", waitError);
+                    ok = false;
+                } else if (exitCode == 0) {
                     error = L"目标进程 LoadLibraryW 返回失败（DLL 可能不兼容或路径不可访问）。";
                     ok = false;
                 }
@@ -883,13 +1096,8 @@ static bool InjectLibrary(HANDLE process, DWORD processId, const fs::path& dll,
     } else {
         error = WinError(L"写入远程内存失败", GetLastError());
     }
-    VirtualFreeEx(process, remote, 0, MEM_RELEASE);
+    if (freeRemote) VirtualFreeEx(process, remote, 0, MEM_RELEASE);
     return ok;
-}
-
-static bool WaitForRemoteModule(DWORD processId, const wchar_t* moduleName,
-    DWORD timeoutMs) {
-    return RemoteModuleBase(processId, moduleName, timeoutMs) != nullptr;
 }
 
 // ------------------------------------------------------------------ 选项解析
@@ -945,8 +1153,6 @@ static bool ParseOptions(int argc, wchar_t** argv, Options& options,
         const std::wstring option = argv[index];
         if (gameArguments) { options.gameArguments.push_back(option); continue; }
         if (option == L"--") { gameArguments = true; continue; }
-
-        // 带取值的选项统一处理：缺值、空值都明确报错，而不是静默当成“没写”。
         if (option == L"--game" || option == L"--parent" || option == L"--inject" ||
             option == L"--inject-timeout") {
             if (index + 1 >= argc) { error = L"参数 " + option + L" 缺少取值。"; return false; }
@@ -959,9 +1165,8 @@ static bool ParseOptions(int argc, wchar_t** argv, Options& options,
             } else if (option == L"--inject") {
                 options.injectDll = value;
             } else {
-                wchar_t* end = nullptr;
-                const unsigned long long ms = std::wcstoull(value.c_str(), &end, 10);
-                if (!end || *end != L'\0' || ms > 3600000ull) {
+                unsigned long long ms = 0;
+                if (!ParseUnsigned(value, ms) || ms > 3600000ull) {
                     error = L"--inject-timeout 需要 0..3600000 的整数（毫秒），收到: " + value;
                     return false;
                 }
@@ -976,51 +1181,102 @@ static bool ParseOptions(int argc, wchar_t** argv, Options& options,
         else if (option == L"--no-wait") options.noWait = true;
         else if (option == L"--force") options.force = true;
         else if (option == L"--config") options.config = true;
-        else if (option == L"--debug") continue;   // 入口处已预扫描，这里只是接受该参数
+        else if (option == L"--debug") continue;
         else if (option == L"-h" || option == L"--help" || option == L"/?") options.help = true;
         else { error = L"未知参数: " + option; return false; }
     }
     return true;
 }
 
-// ---------------------------------------------------------------------- main
+static bool PreScanDebug(int argc, wchar_t** argv) {
+    if (!argv) return false;
+    for (int index = 1; index < argc; ++index) {
+        const std::wstring argument = argv[index];
+        if (argument == L"--") break;
+        if (argument == L"--debug") return true;
+        if (argument == L"--game" || argument == L"--parent" ||
+            argument == L"--inject" || argument == L"--inject-timeout")
+            ++index;
+    }
+    return false;
+}
 
 // ------------------------------------------------------- --no-wait 的看护进程
-// --no-wait 时主程序马上返回，但隐藏的官方父进程不能跟着消失：游戏稍后还要做
-// 父进程校验，父进程没了就是 10100。所以另起一个分离的自身副本，等游戏退出后
-// 再清理那个父进程。
+
+static HANDLE g_activeParentHandle = nullptr;
+static bool g_gameResumed = false;
+
+static BOOL WINAPI ConsoleCtrlHandler(DWORD type) {
+    if (!g_gameResumed && g_activeParentHandle &&
+        (type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT ||
+         type == CTRL_CLOSE_EVENT || type == CTRL_LOGOFF_EVENT ||
+         type == CTRL_SHUTDOWN_EVENT)) {
+        TerminateProcess(g_activeParentHandle, 0);
+    }
+    return FALSE;
+}
+
+static bool IsAllowedParentProcess(HANDLE process) {
+    wchar_t path[32768]{};
+    DWORD size = static_cast<DWORD>(std::size(path));
+    if (!QueryFullProcessImageNameW(process, 0, path, &size)) return false;
+    return IsAllowedParentName(fs::path(std::wstring(path, size)).filename().wstring());
+}
+
 static bool SpawnKeeper(DWORD parentPid, DWORD gamePid) {
     const auto self = ModulePath();
-    std::wstring command = CommandLineFor(self, {L"--keeper",
-        std::to_wstring(parentPid), std::to_wstring(gamePid)});
-    STARTUPINFOW startup{};
-    startup.cb = sizeof(startup);
-    PROCESS_INFORMATION info{};
-    if (!CreateProcessW(self.c_str(), command.data(), nullptr, nullptr, FALSE,
-            DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT, nullptr,
-            self.parent_path().c_str(), &startup, &info))
-        return false;
-    CloseHandle(info.hThread);
-    CloseHandle(info.hProcess);
-    return true;
+    if (self.empty()) return false;
+    const std::wstring command = CommandLineFor(self,
+        { L"--keeper", std::to_wstring(parentPid), std::to_wstring(gamePid) });
+    for (int attempt = 0; attempt < 3; ++attempt) {
+        std::wstring mutableCommand = command;
+        STARTUPINFOW startup{};
+        startup.cb = sizeof(startup);
+        PROCESS_INFORMATION info{};
+        if (CreateProcessW(self.c_str(), mutableCommand.data(), nullptr, nullptr, FALSE,
+                DETACHED_PROCESS | CREATE_UNICODE_ENVIRONMENT, nullptr,
+                self.parent_path().c_str(), &startup, &info)) {
+            CloseHandle(info.hThread);
+            CloseHandle(info.hProcess);
+            return true;
+        }
+        Sleep(50);
+    }
+    return false;
 }
 
 static int RunKeeper(DWORD parentPid, DWORD gamePid) {
-    HANDLE game = OpenProcess(SYNCHRONIZE, FALSE, gamePid);
-    HANDLE parent = OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, FALSE, parentPid);
-    if (!parent) { if (game) CloseHandle(game); return 0; }
-    if (!game) { TerminateProcess(parent, 0); CloseHandle(parent); return 0; }
-    // 句柄在 keeper 启动时就已打开，即使 PID 之后被复用也不会等错对象。
-    WaitForSingleObject(game, INFINITE);
-    if (WaitForSingleObject(parent, 0) == WAIT_TIMEOUT) TerminateProcess(parent, 0);
-    CloseHandle(game);
-    CloseHandle(parent);
+    if (!parentPid || !gamePid) return 0;
+    UniqueHandle game;
+    for (int attempt = 0; attempt < 20; ++attempt) {
+        game.Reset(OpenProcess(SYNCHRONIZE, FALSE, gamePid));
+        if (game) break;
+        if (GetLastError() == ERROR_INVALID_PARAMETER) {
+            UniqueHandle parent(OpenProcess(
+                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE,
+                FALSE, parentPid));
+            if (parent && IsAllowedParentProcess(parent.get())) {
+                if (WaitForSingleObject(parent.get(), 0) == WAIT_TIMEOUT)
+                    TerminateProcess(parent.get(), 0);
+            }
+            return 0;
+        }
+        Sleep(50);
+    }
+    if (!game) return 0;
+    UniqueHandle parent(OpenProcess(
+        PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | SYNCHRONIZE,
+        FALSE, parentPid));
+    if (!parent || !IsAllowedParentProcess(parent.get())) return 0;
+    if (WaitForSingleObject(game.get(), INFINITE) != WAIT_OBJECT_0) return 0;
+    if (WaitForSingleObject(parent.get(), 0) == WAIT_TIMEOUT)
+        TerminateProcess(parent.get(), 0);
     return 0;
 }
 
-static int RunMain(int argc, wchar_t** argv) {
-    if (g_hasConsole) SetConsoleOutputCP(CP_UTF8);
+// ---------------------------------------------------------------------- main
 
+static int RunMain(int argc, wchar_t** argv) {
     Options options;
     std::wstring error;
     if (!ParseOptions(argc, argv, options, error)) {
@@ -1032,6 +1288,8 @@ static int RunMain(int argc, wchar_t** argv) {
     if (options.help) { PrintUsage(); return 0; }
 
     InitConfig(options.config);
+    const std::wstring configuredGame = ReadConfig(L"game");
+    const std::wstring configuredParent = ReadConfig(L"parent");
 
     PrintLine(L"=== Endfield Quick Launch ===");
     PrintLine(std::wstring(L"当前权限: ") + (IsElevated() ? L"管理员" : L"普通用户"));
@@ -1044,10 +1302,7 @@ static int RunMain(int argc, wchar_t** argv) {
 
     // ---- 1. 找游戏
     fs::path game = options.game;
-    if (game.empty()) {
-        const std::wstring configured = ReadConfig(L"game");
-        if (!configured.empty()) game = configured;
-    }
+    if (game.empty() && !configuredGame.empty()) game = configuredGame;
     if (game.empty()) {
         PrintLine(L"[*] 未指定 --game，正在自动查找 Endfield.exe ...");
         game = FindGameExecutable();
@@ -1059,8 +1314,8 @@ static int RunMain(int argc, wchar_t** argv) {
         }
         PrintLine(L"[+] 自动找到: " + game.wstring());
     }
-    std::error_code ec;
-    if (!fs::is_regular_file(game, ec)) {
+    std::error_code gameError;
+    if (!fs::is_regular_file(game, gameError)) {
         PrintLine(L"[错误] 游戏文件不存在: " + game.wstring());
         return 3;
     }
@@ -1068,67 +1323,74 @@ static int RunMain(int argc, wchar_t** argv) {
         PrintLine(L"[错误] --game 必须指向 Endfield.exe，当前是: " + game.filename().wstring());
         return 2;
     }
-    std::error_code absoluteError;
-    game = fs::absolute(game, absoluteError).lexically_normal();
-    if (absoluteError) {
-        PrintLine(L"[错误] 无法解析游戏路径: " + game.wstring());
+    game = NormalizePath(game);
+    if (!IsPeImage(game)) {
+        PrintLine(L"[错误] 游戏文件不是有效的 PE 映像: " + game.wstring());
         return 3;
     }
-    // 诊断/预演不应该留下副作用，只有真要启动时才记住这次的选择。
-    if (!options.dryRun && !options.diagnose) WriteConfig(L"game", game.wstring());
 
     // ---- 2. 找官方启动器
-    std::vector<fs::path> launcherCandidates;
     fs::path parentPath;
     if (options.noParent) {
         PrintLine(L"[*] --no-parent：跳过官方启动器父进程（直启模式）");
     } else {
+        bool needAutoScan = true;
         if (!options.parent.empty()) {
             parentPath = options.parent;
-        } else {
-            const std::wstring configured = ReadConfig(L"parent");
-            if (!configured.empty()) parentPath = configured;
+            needAutoScan = false;
+        } else if (!configuredParent.empty()) {
+            parentPath = configuredParent;
+            needAutoScan = false;
         }
-
-        if (!parentPath.empty()) {
+        if (!needAutoScan) {
+            const bool explicitParent = !options.parent.empty();
             fs::path resolved;
-            if (!ResolveToGamesCore(parentPath, resolved)) {
-                PrintLine(L"[错误] 无法从指定路径解析出 Games.exe: " + parentPath.wstring());
-                return 6;
+            bool resolvedOk = ResolveToGamesCore(parentPath, resolved);
+            if (resolvedOk) {
+                resolved = NormalizePath(resolved);
+                resolvedOk = IsAllowedParentName(resolved.filename().wstring()) &&
+                    IsPeImage(resolved);
             }
-            parentPath = resolved;
-            PrintLine(L"[+] 使用指定的官方启动器: " + parentPath.wstring());
-            const auto trust = VerifyAuthenticode(parentPath);
-            if (trust.trusted) {
-                PrintLine(L"[+] 签名验证通过" +
-                    (trust.signer.empty() ? std::wstring() : L"（" + trust.signer + L"）"));
-            } else {
-                PrintLine(L"[!] 签名验证未通过 (" + StatusHex(trust.status) + L")");
-                if (!options.force) {
-                    PrintLine(L"    正式的游戏父进程校验会失败。加 --force 可强行继续。");
+            if (!resolvedOk) {
+                if (explicitParent) {
+                    PrintLine(L"[错误] 无法从指定路径解析出有效的 Games.exe: " +
+                        parentPath.wstring());
                     return 6;
                 }
-                PrintLine(L"    --force 已指定，继续执行。");
+                PrintLine(L"[!] 配置中的父进程路径不可用，重新自动扫描: " +
+                    parentPath.wstring());
+                parentPath.clear();
+                needAutoScan = true;
+            } else {
+                parentPath = resolved;
+                PrintLine(L"[+] 使用指定的官方启动器: " + parentPath.wstring());
+                const TrustResult trust = VerifyAuthenticode(parentPath);
+                PrintTrustResult(trust, options.force);
+                if (!trust.valid() && !options.force) return 6;
             }
-        } else {
+        }
+        if (needAutoScan) {
             PrintLine(L"[*] 正在扫描本机官方启动器 ...");
-            launcherCandidates = CollectLauncherCandidates();
-            // 一次验完所有候选：诊断模式全部列出，正常启动时按版本号降序取第一个
-            // 签名有效的。最高版本目录可能正在更新（签名暂时无效），这种情况要退到
-            // 下一个候选，而不是直接失败。
-            std::vector<TrustResult> trusts;
-            trusts.reserve(launcherCandidates.size());
-            for (const auto& candidate : launcherCandidates)
-                trusts.push_back(VerifyAuthenticode(candidate));
+            const std::vector<fs::path> launcherCandidates = CollectLauncherCandidates();
+            std::vector<TrustResult> trusts(launcherCandidates.size());
+            std::vector<bool> verified(launcherCandidates.size(), false);
+            auto ensureTrust = [&](size_t index) -> const TrustResult& {
+                if (!verified[index]) {
+                    trusts[index] = VerifyAuthenticode(launcherCandidates[index]);
+                    verified[index] = true;
+                }
+                return trusts[index];
+            };
             if (options.diagnose) {
                 if (launcherCandidates.empty()) PrintLine(L"    （没有找到任何候选）");
                 for (size_t index = 0; index < launcherCandidates.size(); ++index) {
-                    const TrustResult& candidateTrust = trusts[index];
+                    const TrustResult& trust = ensureTrust(index);
                     PrintLine(L"    - " + launcherCandidates[index].wstring());
                     PrintLine(std::wstring(L"        签名: ") +
-                        (candidateTrust.trusted ? L"有效" : L"无效") +
-                        (candidateTrust.signer.empty() ? L"" : L" / " + candidateTrust.signer) +
-                        L"  (status=" + StatusHex(candidateTrust.status) + L")");
+                        (trust.valid() ? L"有效" :
+                         (trust.trusted ? L"签名有效但签名者不符" : L"无效")) +
+                        (trust.signer.empty() ? L"" : L" / " + trust.signer) +
+                        L"  (status=" + StatusHex(trust.status) + L")");
                 }
             }
             size_t chosen = launcherCandidates.size();
@@ -1136,11 +1398,13 @@ static int RunMain(int argc, wchar_t** argv) {
             for (size_t index = 0; index < launcherCandidates.size(); ++index) {
                 if (!IsPeImage(launcherCandidates[index])) continue;
                 if (firstPe == launcherCandidates.size()) firstPe = index;
-                if (trusts[index].trusted || options.force) { chosen = index; break; }
+                const TrustResult& trust = ensureTrust(index);
+                if (trust.valid() || options.force) { chosen = index; break; }
             }
             if (chosen == launcherCandidates.size()) {
                 if (firstPe != launcherCandidates.size()) {
-                    PrintLine(L"[!] 所有候选的签名都无效 (" + StatusHex(trusts[firstPe].status) + L")");
+                    PrintLine(L"[!] 所有候选的签名都不可用 (" +
+                        StatusHex(trusts[firstPe].status) + L")");
                     PrintLine(L"    正式的游戏父进程校验会失败。加 --force 可强行继续。");
                 } else if (launcherCandidates.empty()) {
                     PrintLine(L"[错误] 没有找到官方启动器 Games.exe。");
@@ -1153,16 +1417,11 @@ static int RunMain(int argc, wchar_t** argv) {
             }
             parentPath = launcherCandidates[chosen];
             PrintLine(L"[+] 选中官方启动器: " + parentPath.wstring());
-            if (trusts[chosen].trusted) {
-                PrintLine(L"[+] 签名验证通过" +
-                    (trusts[chosen].signer.empty() ? std::wstring()
-                                                  : L"（" + trusts[chosen].signer + L"）"));
-            } else {
-                PrintLine(L"[!] 签名验证未通过 (" + StatusHex(trusts[chosen].status) + L")");
-                PrintLine(L"    --force 已指定，强制继续。");
-            }
+            PrintTrustResult(trusts[chosen], options.force);
         }
-        if (!options.dryRun && !options.diagnose) WriteConfig(L"parent", parentPath.wstring());
+    }
+    if (!options.dryRun && !options.diagnose && !g_configPath.empty()) {
+        WriteConfigFile(game.wstring(), options.noParent ? configuredParent : parentPath.wstring());
     }
 
     // ---- 3. 诊断模式
@@ -1190,140 +1449,159 @@ static int RunMain(int argc, wchar_t** argv) {
     }
 
     // ---- 5. 启动
-    // Steam 环境变量必须在创建游戏进程之前设置，否则子进程继承不到。
     if (options.steam) {
-        SetEnvironmentVariableW(L"SteamOverlayGameId", L"4732690");
-        SetEnvironmentVariableW(L"SteamAppId", L"4732690");
-        SetEnvironmentVariableW(L"SteamGameId", L"4732690");
-        PrintLine(L"[*] 已设置 Steam 环境变量 (AppID 4732690)");
+        const BOOL overlay = SetEnvironmentVariableW(L"SteamOverlayGameId", L"4732690");
+        const BOOL app = SetEnvironmentVariableW(L"SteamAppId", L"4732690");
+        const BOOL gameId = SetEnvironmentVariableW(L"SteamGameId", L"4732690");
+        if (overlay && app && gameId) {
+            PrintLine(L"[*] 已设置 Steam 环境变量 (AppID 4732690)");
+        } else {
+            PrintLine(L"[!] 设置 Steam 环境变量失败 (Win32 " +
+                std::to_wstring(GetLastError()) + L")");
+        }
     }
-
+    SetConsoleCtrlHandler(ConsoleCtrlHandler, TRUE);
     OfficialParent parent;
     if (!options.noParent) {
         if (!parent.Start(parentPath, error)) {
             PrintLine(L"[错误] " + error);
-            return 4;
+            return 6;
         }
+        g_activeParentHandle = parent.handle();
         PrintLine(L"[+] 已创建隐藏的官方启动器父进程 (PID " +
             std::to_wstring(GetProcessId(parent.handle())) + L")");
     }
 
-    PROCESS_INFORMATION gameProcess{};
-    if (options.noParent) {
-        std::wstring command = CommandLineFor(game, options.gameArguments);
-        // 注意：lpStartupInfo 不能传 nullptr，否则 CreateProcessW 直接返回
-        // ERROR_INVALID_PARAMETER(87)；必须给一个填好 cb 的 STARTUPINFOW。
-        STARTUPINFOW startup{};
-        startup.cb = sizeof(startup);
-        if (!CreateProcessW(game.c_str(), command.data(), nullptr, nullptr, FALSE,
-                CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT, nullptr,
-                game.parent_path().c_str(), &startup, &gameProcess)) {
-            const DWORD lastError = GetLastError();
-            PrintLine(L"[错误] " + WinError(L"创建游戏进程失败", lastError));
-            if (lastError == ERROR_ELEVATION_REQUIRED)
-                PrintLine(L"       游戏要求管理员权限，请以管理员身份运行本程序重试。");
-            return 4;
-        }
-    } else {
-        // 控制台子系统程序在"父进程属性"下会以 0xC0000142 立即退出（拿不到控制台），
-        // 因此为 CUI 目标显式分配新控制台；游戏本体是 GUI 子系统，不受影响。
-        DWORD creationFlags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
-        if (PeSubsystem(game) == IMAGE_SUBSYSTEM_WINDOWS_CUI)
-            creationFlags |= CREATE_NEW_CONSOLE;
-        if (!parent.CreateGame(game, options.gameArguments,
-                creationFlags, gameProcess, error)) {
-            PrintLine(L"[错误] " + error);
+    PROCESS_INFORMATION gameInfo{};
+    DWORD creationFlags = CREATE_SUSPENDED | CREATE_UNICODE_ENVIRONMENT;
+    if (!options.noParent && PeSubsystem(game) == IMAGE_SUBSYSTEM_WINDOWS_CUI)
+        creationFlags |= CREATE_NEW_CONSOLE;
+    DWORD createError = 0;
+    if (!CreateGameProcess(options.noParent ? nullptr : parent.handle(), game,
+            options.gameArguments, creationFlags, gameInfo, error, createError)) {
+        PrintLine(L"[错误] " + error);
+        if (createError == ERROR_ELEVATION_REQUIRED)
+            PrintLine(L"       游戏要求管理员权限，请以管理员身份运行本程序重试。");
+        else
             PrintLine(L"       若提示拒绝访问/需要提升，请以管理员身份运行本程序重试。");
-            return 4;
-        }
+        return 4;
     }
-    PrintLine(L"[+] 已创建游戏进程 (PID " + std::to_wstring(gameProcess.dwProcessId) + L")");
-
-    if (ResumeThread(gameProcess.hThread) == static_cast<DWORD>(-1)) {
-        PrintLine(L"[错误] " + WinError(L"恢复游戏主线程失败", GetLastError()));
-        TerminateProcess(gameProcess.hProcess, 0);
-        CloseHandle(gameProcess.hThread);
-        CloseHandle(gameProcess.hProcess);
+    UniqueHandle gameProcess(gameInfo.hProcess);
+    UniqueHandle gameThread(gameInfo.hThread);
+    PrintLine(L"[+] 已创建游戏进程 (PID " + std::to_wstring(gameInfo.dwProcessId) + L")");
+    if (ResumeThread(gameThread.get()) == static_cast<DWORD>(-1)) {
+        const DWORD resumeError = GetLastError();
+        PrintLine(L"[错误] " + WinError(L"恢复游戏主线程失败", resumeError));
+        TerminateProcess(gameProcess.get(), 0);
         return 5;
     }
-    CloseHandle(gameProcess.hThread);
+    gameThread.Reset();
+    g_gameResumed = true;
+    if (!options.noParent) parent.SetTerminateOnDestroy(false);
     PrintLine(L"[+] 游戏已启动");
+
+    bool keeperStarted = false;
+    if (!options.noParent && parent.valid()) {
+        keeperStarted = SpawnKeeper(GetProcessId(parent.handle()), gameInfo.dwProcessId);
+        if (keeperStarted) {
+            g_activeParentHandle = nullptr;
+            if (options.noWait) PrintLine(L"[+] 已启动看护进程，游戏退出后自动清理隐藏父进程");
+        } else {
+            PrintLine(L"[!] 看护进程创建失败" +
+                std::wstring(options.noWait ? L"，隐藏父进程可能残留到重启"
+                                           : L"，将由本进程在游戏退出后清理"));
+        }
+    }
 
     // ---- 6. 可选注入
     if (!options.injectDll.empty()) {
         std::error_code injectError;
-        const fs::path injectPath = fs::absolute(options.injectDll, injectError);
-        if (injectError || !fs::is_regular_file(injectPath, injectError)) {
+        fs::path injectPath = fs::absolute(options.injectDll, injectError);
+        if (!injectError) injectPath = injectPath.lexically_normal();
+        std::error_code injectStat;
+        if (injectError || !fs::is_regular_file(injectPath, injectStat)) {
             PrintLine(L"[!] 注入目标不可用，跳过: " + options.injectDll.wstring());
         } else {
-            if (options.injectTimeoutMs > 0) {
-                PrintLine(L"[*] 等待 GameAssembly.dll 就绪后注入 ...");
-                if (!WaitForRemoteModule(gameProcess.dwProcessId, L"GameAssembly.dll",
-                        options.injectTimeoutMs))
-                    PrintLine(L"[!] 等待 GameAssembly.dll 超时，仍然尝试注入。");
-                // 模块加载完到能安全 LoadLibraryW 之间还有一小段托管运行时初始化。
-                Sleep(1500);
+            std::wstring archError;
+            if (!CheckArchitecture(gameProcess.get(), archError)) {
+                PrintLine(L"[!] 注入失败: " + archError);
+            } else {
+                bool alive = WaitForSingleObject(gameProcess.get(), 0) != WAIT_OBJECT_0;
+                if (!alive) {
+                    PrintLine(L"[!] 游戏进程已退出，跳过注入。");
+                } else {
+                    if (options.injectTimeoutMs > 0) {
+                        PrintLine(L"[*] 等待 GameAssembly.dll 就绪后注入 ...");
+                        if (!RemoteModuleBase(gameInfo.dwProcessId, L"GameAssembly.dll",
+                                gameProcess.get(), options.injectTimeoutMs)) {
+                            if (WaitForSingleObject(gameProcess.get(), 0) == WAIT_OBJECT_0) {
+                                alive = false;
+                                PrintLine(L"[!] 游戏进程已退出，跳过注入。");
+                            } else {
+                                PrintLine(L"[!] 等待 GameAssembly.dll 超时，仍然尝试注入。");
+                            }
+                        }
+                    }
+                    if (alive) {
+                        if (options.injectTimeoutMs > 0) Sleep(kInjectSettleMs);
+                        if (InjectLibrary(gameProcess.get(), gameInfo.dwProcessId,
+                                injectPath, error))
+                            PrintLine(L"[+] 注入完成: " + injectPath.filename().wstring());
+                        else
+                            PrintLine(L"[!] 注入失败: " + error);
+                    }
+                }
             }
-            if (InjectLibrary(gameProcess.hProcess, gameProcess.dwProcessId, injectPath, error))
-                PrintLine(L"[+] 注入完成: " + injectPath.filename().wstring());
-            else
-                PrintLine(L"[!] 注入失败: " + error);
         }
     }
 
     if (options.noWait) {
         PrintLine(L"[*] --no-wait：不等待游戏退出。");
-        if (!options.noParent && parent.valid()) {
-            // 一定不能在这里 TerminateProcess 父进程（否则游戏后续校验会 10100）。
-            if (SpawnKeeper(GetProcessId(parent.handle()), gameProcess.dwProcessId))
-                PrintLine(L"[+] 已启动看护进程，游戏退出后自动清理隐藏父进程");
-            else
-                PrintLine(L"[!] 看护进程创建失败，隐藏父进程可能残留到重启");
-            parent.Detach();
-        }
-        CloseHandle(gameProcess.hProcess);
+        if (!options.noParent && parent.valid()) parent.Detach();
+        g_activeParentHandle = nullptr;
         return 0;
     }
 
     PrintLine(L"[*] 等待游戏退出 ...");
-    WaitForSingleObject(gameProcess.hProcess, INFINITE);
+    const DWORD waitResult = WaitForSingleObject(gameProcess.get(), INFINITE);
+    if (waitResult != WAIT_OBJECT_0) {
+        const DWORD waitError = GetLastError();
+        PrintLine(L"[!] 等待游戏退出失败: " + WinError(L"等待游戏进程失败", waitError));
+        if (!options.noParent) parent.Cleanup();
+        g_activeParentHandle = nullptr;
+        return 1;
+    }
     DWORD exitCode = 0;
-    GetExitCodeProcess(gameProcess.hProcess, &exitCode);
-    CloseHandle(gameProcess.hProcess);
-    PrintLine(L"[+] 游戏已退出，退出码 " + std::to_wstring(exitCode));
-
+    if (GetExitCodeProcess(gameProcess.get(), &exitCode)) {
+        PrintLine(L"[+] 游戏已退出，退出码 " + std::to_wstring(exitCode));
+    } else {
+        PrintLine(L"[!] 读取游戏退出码失败: " + WinError(L"GetExitCodeProcess", GetLastError()));
+    }
     if (!options.noParent) {
         parent.Cleanup();
         PrintLine(L"[+] 已清理隐藏的官方启动器父进程");
     }
+    g_activeParentHandle = nullptr;
     return 0;
 }
 
+}  // namespace
+
 // ------------------------------------------------------------------ 程序入口
-//
-// 以 GUI 子系统链接（-mwindows），双击运行时不会闪出黑色控制台窗口。
-// 清单文件里声明了 requireAdministrator，双击/从资源管理器运行时由 Windows
-// 直接弹出 UAC 提权对话框（游戏与官方启动器本身也是 requireAdministrator）。
+#ifndef EQL_UNIT_TEST
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     int argc = 0;
     wchar_t** argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    // 先认 --debug：参数写错时也照样留下日志，否则排查没线索。
-    // -- 之后的都是游戏参数，不能当成自己的开关。
-    for (int index = 1; argv && index < argc; ++index) {
-        const std::wstring argument = argv[index];
-        if (argument == L"--") break;
-        if (argument == L"--debug") { g_debugLog = true; break; }
-    }
-    InitOutput();
-
-    // 隐藏的看护模式：--keeper <父进程PID> <游戏PID>，完全静默，不弹任何窗口。
     if (argv && argc == 4 && std::wstring(argv[1]) == L"--keeper") {
-        const int code = RunKeeper(static_cast<DWORD>(_wtoi(argv[2])),
-            static_cast<DWORD>(_wtoi(argv[3])));
+        DWORD parentPid = 0, gamePid = 0;
+        int code = 0;
+        if (ParsePid(argv[2], parentPid) && ParsePid(argv[3], gamePid))
+            code = RunKeeper(parentPid, gamePid);
         LocalFree(argv);
         return code;
     }
-
+    g_debugLog = PreScanDebug(argc, argv);
+    InitOutput();
     int code = 1;
     if (!argv) {
         PrintLine(L"[错误] 无法解析命令行。");
@@ -1332,7 +1610,6 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
         try {
             code = RunMain(argc, argv);
         } catch (...) {
-            // 以 GUI 子系统链接时未捕获异常会静默消失，这里兜住并给出可诊断的信息。
             PrintLine(L"[错误] 程序遇到未预期的异常，已中止。");
             code = 1;
         }
@@ -1340,3 +1617,4 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, LPWSTR, int) {
     }
     return Finish(code);
 }
+#endif
